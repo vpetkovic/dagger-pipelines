@@ -17,6 +17,10 @@ import {
   func,
 } from "@dagger.io/dagger"
 
+/** The image wrangler runs in, pinned by digest so a moved tag cannot change it. */
+const NODE_IMAGE =
+  "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"
+
 @object()
 export class CloudflarePages {
   /**
@@ -29,6 +33,10 @@ export class CloudflarePages {
    * Set `commitDirty` when the artifact is mounted standalone (no git tree),
    * which wrangler otherwise reports as a dirty deploy. The Cloudflare API
    * token is passed as a Dagger Secret and never logged.
+   *
+   * Wrangler and every package it depends on are installed with `npm ci` from
+   * the lockfile in `tooling/wrangler`, which pins each to an integrity hash,
+   * before the token is attached; the image is pinned by digest.
    */
   @func()
   async deploy(
@@ -37,11 +45,10 @@ export class CloudflarePages {
     cfApiToken: Secret,
     cfAccountId: string,
     branch: string = "",
-    nodeVersion: string = "20",
     commitDirty: boolean = false,
   ): Promise<string> {
     const args = [
-      "npx", "wrangler", "pages", "deploy", ".",
+      "/tooling/node_modules/.bin/wrangler", "pages", "deploy", ".",
       "--project-name", projectName,
     ]
 
@@ -53,15 +60,30 @@ export class CloudflarePages {
       args.push("--commit-dirty=true")
     }
 
-    return dag
-      .container()
-      .from(`node:${nodeVersion}`)
-      .withExec(["npm", "install", "-g", "wrangler"])
+    return this.tooling()
       .withMountedDirectory("/deploy", source)
       .withWorkdir("/deploy")
       .withSecretVariable("CLOUDFLARE_API_TOKEN", cfApiToken)
       .withEnvVariable("CLOUDFLARE_ACCOUNT_ID", cfAccountId)
       .withExec(args)
       .stdout()
+  }
+
+  /** The pinned image with the locked wrangler installed in /tooling. */
+  private tooling() {
+    return dag
+      .container()
+      .from(NODE_IMAGE)
+      .withDirectory("/tooling", dag.currentModule().source().directory("tooling/wrangler"))
+      .withWorkdir("/tooling")
+      .withExec(["npm", "ci", "--no-audit", "--no-fund"])
+  }
+
+  /** Self-test: the locked wrangler installs and reports the pinned version. */
+  @func()
+  async testTooling(): Promise<string> {
+    const version = await this.tooling().withExec(["/tooling/node_modules/.bin/wrangler", "--version"]).stdout()
+    if (!version.includes("4.158.0")) throw new Error(`the locked wrangler reports ${version.trim()}, not 4.158.0`)
+    return "WRANGLER_TOOLING_OK"
   }
 }
