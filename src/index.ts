@@ -64,6 +64,7 @@ import { CloudflarePages } from "./cloudflare-pages.js"
 import { DotnetMigrations } from "./dotnet-migrations.js"
 import { Changelog } from "./changelog.js"
 import { Postgres } from "./postgres.js"
+import { assertMinTests, countDotnetTests } from "./dotnet-test-count.js"
 
 export { NodeCi } from "./node.js"
 export { Frontend } from "./frontend.js"
@@ -258,6 +259,9 @@ export class DaggerPipelines {
 
   /**
    * Run tests for a specific test project or the full solution
+   *
+   * Set `minTests` above 0 to fail the run when fewer tests executed (total minus skipped,
+   * summed over every test assembly). The default 0 checks nothing.
    */
   @func()
   async test(
@@ -266,9 +270,10 @@ export class DaggerPipelines {
     dotnetVersion: string = "8.0",
     configuration: string = "Release",
     testProject: string = "",
+    minTests: number = 0,
   ): Promise<string> {
     const target = testProject || solution
-    return this.build(source, solution, dotnetVersion, configuration)
+    const output = await this.build(source, solution, dotnetVersion, configuration)
       .withExec([
         "dotnet",
         "test",
@@ -280,6 +285,13 @@ export class DaggerPipelines {
         "normal",
       ])
       .stdout()
+    return minTests > 0 ? `${output}\n${this.minTestsReport(output, minTests)}` : output
+  }
+
+  /** Asserts the floor on a `dotnet test` output and says what it counted. */
+  private minTestsReport(output: string, minTests: number): string {
+    const count = assertMinTests(output, minTests)
+    return `dotnet test executed ${count.executed} test(s) across ${count.assemblies} assembly summary(ies), at or above the floor of ${minTests}.`
   }
 
   /**
@@ -349,6 +361,9 @@ export class DaggerPipelines {
    * test container is untouched and behaves exactly as before. The other
    * `postgres*` parameters tune the image, database name, credentials, bound
    * hostname, and port.
+   *
+   * Set `minTests` above 0 to fail the run when fewer tests executed (total minus skipped,
+   * summed over every test assembly). The default 0 checks nothing.
    */
   @func()
   async ci(
@@ -367,6 +382,7 @@ export class DaggerPipelines {
     postgresHost: string = "postgres",
     postgresPort: number = 5432,
     postgresConnStringEnv: string = "DATABASE_URL",
+    minTests: number = 0,
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -397,7 +413,7 @@ export class DaggerPipelines {
 
     // Run tests — fail fast before packing
     const target = testProject || solution
-    await testContainer
+    const testOutput = await testContainer
       .withExec([
         "dotnet",
         "test",
@@ -409,6 +425,7 @@ export class DaggerPipelines {
         "normal",
       ])
       .stdout()
+    if (minTests > 0) console.log(this.minTestsReport(testOutput, minTests))
 
     // Pack from the same built container
     const projectList = projects.split(",").map((p) => p.trim())
@@ -501,6 +518,40 @@ export class DaggerPipelines {
   /**
    * Verify pack produces .nupkg files in /packages
    */
+  /**
+   * Self-test for `minTests`: the counter reads both summary formats, the test project's five tests
+   * meet a floor of five, and a floor of six fails the run.
+   */
+  @func()
+  async testMinTests(): Promise<string> {
+    const sample = [
+      "Test Run Successful.",
+      "Total tests: 3",
+      "     Passed: 2",
+      "    Skipped: 1",
+      " Total time: 0.8 Seconds",
+      "Passed!  - Failed:     0, Passed:   620, Skipped:     0, Total:   620, Duration: 1 s - A.Tests.dll (net9.0)",
+    ].join("\n")
+    const counted = countDotnetTests(sample)
+    if (counted.assemblies !== 2 || counted.total !== 623 || counted.skipped !== 1 || counted.executed !== 622)
+      throw new Error(`countDotnetTests read ${JSON.stringify(counted)} from the sample`)
+    if (countDotnetTests("Build succeeded.").executed !== 0)
+      throw new Error("countDotnetTests counted tests in an output with no test summary")
+
+    const source = dag.currentModule().source().directory("testdata")
+    await this.test(source, "TestProject.sln", "8.0", "Release", "", 5)
+
+    let refused = false
+    try {
+      await this.test(source, "TestProject.sln", "8.0", "Release", "", 6)
+    } catch (error) {
+      refused = /below the floor of 6/.test(String(error))
+      if (!refused) throw error
+    }
+    if (!refused) throw new Error("a floor above the executed count did not fail the run")
+    return "MIN_TESTS_OK"
+  }
+
   @func()
   async testPack(): Promise<string> {
     const source = dag.currentModule().source().directory("testdata")
