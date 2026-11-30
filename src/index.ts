@@ -64,7 +64,7 @@ import { CloudflarePages } from "./cloudflare-pages.js"
 import { DotnetMigrations } from "./dotnet-migrations.js"
 import { Changelog } from "./changelog.js"
 import { Postgres } from "./postgres.js"
-import { assertMinTests, countDotnetTests } from "./dotnet-test-count.js"
+import { assertTestFloor, countTrx } from "./dotnet-test-results.js"
 
 export { NodeCi } from "./node.js"
 export { Frontend } from "./frontend.js"
@@ -260,8 +260,9 @@ export class DaggerPipelines {
   /**
    * Run tests for a specific test project or the full solution
    *
-   * Set `minTests` above 0 to fail the run when fewer tests executed (total minus skipped,
-   * summed over every test assembly). The default 0 checks nothing.
+   * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
+   * (skipped tests left out) or fewer test assemblies ran. The counts come from the TRX file each
+   * test assembly writes. The defaults, 0, check nothing and add no logger.
    */
   @func()
   async test(
@@ -271,27 +272,43 @@ export class DaggerPipelines {
     configuration: string = "Release",
     testProject: string = "",
     minTests: number = 0,
+    minTestAssemblies: number = 0,
   ): Promise<string> {
     const target = testProject || solution
-    const output = await this.build(source, solution, dotnetVersion, configuration)
-      .withExec([
-        "dotnet",
-        "test",
-        target,
-        "--no-build",
-        "--configuration",
-        configuration,
-        "--verbosity",
-        "normal",
-      ])
-      .stdout()
-    return minTests > 0 ? `${output}\n${this.minTestsReport(output, minTests)}` : output
+    const built = this.build(source, solution, dotnetVersion, configuration)
+    return this.runTests(built, target, configuration, minTests, minTestAssemblies)
   }
 
-  /** Asserts the floor on a `dotnet test` output and says what it counted. */
-  private minTestsReport(output: string, minTests: number): string {
-    const count = assertMinTests(output, minTests)
-    return `dotnet test executed ${count.executed} test(s) across ${count.assemblies} assembly summary(ies), at or above the floor of ${minTests}.`
+  /** Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. */
+  private async runTests(
+    container: Container,
+    target: string,
+    configuration: string,
+    minTests: number,
+    minTestAssemblies: number,
+  ): Promise<string> {
+    const floored = minTests > 0 || minTestAssemblies > 0
+    const resultsDir = "/dotnet-test-results"
+    const ran = container.withExec([
+      "dotnet",
+      "test",
+      target,
+      "--no-build",
+      "--configuration",
+      configuration,
+      "--verbosity",
+      "normal",
+      ...(floored ? ["--logger", "trx", "--results-directory", resultsDir] : []),
+    ])
+    const output = await ran.stdout()
+    if (!floored) return output
+
+    const results = ran.directory(resultsDir)
+    const names = await results.glob("**/*.trx")
+    const count = countTrx(await Promise.all(names.map((name) => results.file(name).contents())))
+    const report = assertTestFloor(count, minTests, minTestAssemblies)
+    console.log(report)
+    return `${output}\n${report}`
   }
 
   /**
@@ -362,8 +379,9 @@ export class DaggerPipelines {
    * `postgres*` parameters tune the image, database name, credentials, bound
    * hostname, and port.
    *
-   * Set `minTests` above 0 to fail the run when fewer tests executed (total minus skipped,
-   * summed over every test assembly). The default 0 checks nothing.
+   * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
+   * (skipped tests left out) or fewer test assemblies ran, counted from each assembly's TRX file.
+   * The defaults, 0, check nothing.
    */
   @func()
   async ci(
@@ -383,6 +401,7 @@ export class DaggerPipelines {
     postgresPort: number = 5432,
     postgresConnStringEnv: string = "DATABASE_URL",
     minTests: number = 0,
+    minTestAssemblies: number = 0,
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -413,19 +432,7 @@ export class DaggerPipelines {
 
     // Run tests — fail fast before packing
     const target = testProject || solution
-    const testOutput = await testContainer
-      .withExec([
-        "dotnet",
-        "test",
-        target,
-        "--no-build",
-        "--configuration",
-        configuration,
-        "--verbosity",
-        "normal",
-      ])
-      .stdout()
-    if (minTests > 0) console.log(this.minTestsReport(testOutput, minTests))
+    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies)
 
     // Pack from the same built container
     const projectList = projects.split(",").map((p) => p.trim())
@@ -516,42 +523,44 @@ export class DaggerPipelines {
   }
 
   /**
-   * Verify pack produces .nupkg files in /packages
-   */
-  /**
-   * Self-test for `minTests`: the counter reads both summary formats, the test project's five tests
-   * meet a floor of five, and a floor of six fails the run.
+   * Self-test for the test floors: TRX counters are summed and a file without them is refused, the
+   * test project's five tests in one assembly meet floors of five and one, and a floor of six tests
+   * or two assemblies fails the run.
    */
   @func()
   async testMinTests(): Promise<string> {
-    const sample = [
-      "Test Run Successful.",
-      "Total tests: 3",
-      "     Passed: 2",
-      "    Skipped: 1",
-      " Total time: 0.8 Seconds",
-      "Passed!  - Failed:     0, Passed:   620, Skipped:     0, Total:   620, Duration: 1 s - A.Tests.dll (net9.0)",
-    ].join("\n")
-    const counted = countDotnetTests(sample)
-    if (counted.assemblies !== 2 || counted.total !== 623 || counted.skipped !== 1 || counted.executed !== 622)
-      throw new Error(`countDotnetTests read ${JSON.stringify(counted)} from the sample`)
-    if (countDotnetTests("Build succeeded.").executed !== 0)
-      throw new Error("countDotnetTests counted tests in an output with no test summary")
+    const trx = (total: number, executed: number) =>
+      `<TestRun><ResultSummary outcome="Completed"><Counters total="${total}" executed="${executed}" passed="${executed}" failed="0" /></ResultSummary></TestRun>`
+    const counted = countTrx([trx(3, 2), trx(620, 620)])
+    if (counted.assemblies !== 2 || counted.total !== 623 || counted.executed !== 622)
+      throw new Error(`countTrx read ${JSON.stringify(counted)} from the sample`)
+    let refusedEmpty = false
+    try {
+      countTrx(["<TestRun />"])
+    } catch {
+      refusedEmpty = true
+    }
+    if (!refusedEmpty) throw new Error("countTrx accepted a TRX file without counters")
 
     const source = dag.currentModule().source().directory("testdata")
-    await this.test(source, "TestProject.sln", "8.0", "Release", "", 5)
+    await this.test(source, "TestProject.sln", "8.0", "Release", "", 5, 1)
 
-    let refused = false
-    try {
-      await this.test(source, "TestProject.sln", "8.0", "Release", "", 6)
-    } catch (error) {
-      refused = /below the floor of 6/.test(String(error))
-      if (!refused) throw error
+    for (const [minTests, minAssemblies] of [[6, 1], [5, 2]]) {
+      let refused = false
+      try {
+        await this.test(source, "TestProject.sln", "8.0", "Release", "", minTests, minAssemblies)
+      } catch (error) {
+        refused = /Below a floor/.test(String(error))
+        if (!refused) throw error
+      }
+      if (!refused) throw new Error(`floors of ${minTests} test(s) and ${minAssemblies} assembly(ies) did not fail the run`)
     }
-    if (!refused) throw new Error("a floor above the executed count did not fail the run")
     return "MIN_TESTS_OK"
   }
 
+  /**
+   * Verify pack produces .nupkg files in /packages
+   */
   @func()
   async testPack(): Promise<string> {
     const source = dag.currentModule().source().directory("testdata")
