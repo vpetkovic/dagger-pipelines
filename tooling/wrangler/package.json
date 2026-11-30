@@ -1,0 +1,8 @@
+{
+  "name": "cloudflare-pages-deploy-tooling",
+  "private": true,
+  "description": "The wrangler the cloudflare-pages deploy function runs, locked with integrity hashes.",
+  "dependencies": {
+    "wrangler": "4.158.0"
+  }
+}
