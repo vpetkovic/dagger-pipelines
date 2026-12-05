@@ -23,18 +23,19 @@ import { runCommand } from "./node-utils.js"
 const PNPM_STORE = "/cache/pnpm-store"
 const TURBO_CACHE = "/cache/turbo"
 
-/** Directories the container generates; never taken from the host, never hashed by Turborepo. */
-const GENERATED = ["node_modules", "dist", ".turbo"]
+/** What the container generates; never taken from the host, never hashed by Turborepo. */
+const GENERATED = ["node_modules", "dist", ".turbo", "*.tsbuildinfo"]
 
 /**
  * Commits the mounted source to a throwaway git repository that ignores
- * GENERATED, unless the source already is one. Turborepo hashes a task's
- * inputs from git; without it, it hashes every file on disk, so build output
- * and logs that earlier tasks wrote change the hash and nothing replays.
+ * GENERATED, unless the source already is a repository or the image has no
+ * git. Turborepo hashes a task's inputs from git; without it, it hashes every
+ * file on disk, so output and logs that earlier tasks wrote change the hash and
+ * nothing replays.
  */
 const INDEX_SOURCE =
-  "test -d .git || { git init -q" +
-  ` && printf '%s/\\n' ${GENERATED.join(" ")} > .git/info/exclude` +
+  "test -e .git || ! command -v git >/dev/null || { git init -q" +
+  ` && printf '%s\\n' ${GENERATED.map((p) => `'${p}'`).join(" ")} > .git/info/exclude` +
   " && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -q -m source; }"
 
 @object()
@@ -57,7 +58,7 @@ export class Frontend {
     // (e.g. a developer's macOS checkout) leaks the wrong esbuild/turbo
     // native binaries and breaks `--frozen-lockfile` installs.
     const cleanSource = dag.directory().withDirectory("/", source, {
-      exclude: GENERATED.map((dir) => `**/${dir}`),
+      exclude: GENERATED.map((pattern) => `**/${pattern}`),
     })
 
     return dag
