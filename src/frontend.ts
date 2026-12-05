@@ -47,12 +47,8 @@ export class Frontend {
    * via npm would pull the latest pnpm and can break `--frozen-lockfile`
    * against a lockfile produced by a pinned, older pnpm.
    *
-   * The pnpm store and the Turborepo local cache live on engine cache volumes,
-   * so a later call on the same engine reuses downloaded packages and replays
-   * Turborepo tasks whose inputs did not change. An engine whose state persists
-   * between CI jobs carries both caches from run to run. A source without its
-   * own git repository is committed to a throwaway one, so Turborepo hashes
-   * only source files.
+   * The pnpm store and Turborepo's local cache are engine cache volumes,
+   * reused by later calls on the same engine.
    */
   @func()
   install(source: Directory, nodeVersion: string = "22"): Container {
