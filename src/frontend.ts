@@ -67,7 +67,7 @@ export class Frontend {
       .withExec(["corepack", "enable"])
       .withMountedCache(PNPM_STORE, dag.cacheVolume(`frontend-pnpm-store-node${nodeVersion}`))
       .withEnvVariable("npm_config_store_dir", PNPM_STORE)
-      .withMountedCache(TURBO_CACHE, dag.cacheVolume("frontend-turbo-cache"))
+      .withMountedCache(TURBO_CACHE, dag.cacheVolume(`frontend-turbo-cache-node${nodeVersion}`))
       .withEnvVariable("TURBO_CACHE_DIR", TURBO_CACHE)
       .withMountedDirectory("/app", cleanSource)
       .withWorkdir("/app")
