@@ -20,6 +20,23 @@ import {
 
 import { runCommand } from "./node-utils.js"
 
+const PNPM_STORE = "/cache/pnpm-store"
+const TURBO_CACHE = "/cache/turbo"
+
+/** Directories the container generates; never taken from the host, never hashed by Turborepo. */
+const GENERATED = ["node_modules", "dist", ".turbo"]
+
+/**
+ * Commits the mounted source to a throwaway git repository that ignores
+ * GENERATED, unless the source already is one. Turborepo hashes a task's
+ * inputs from git; without it, it hashes every file on disk, so build output
+ * and logs that earlier tasks wrote change the hash and nothing replays.
+ */
+const INDEX_SOURCE =
+  "test -d .git || { git init -q" +
+  ` && printf '%s/\\n' ${GENERATED.join(" ")} > .git/info/exclude` +
+  " && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -q -m source; }"
+
 @object()
 export class Frontend {
   /**
@@ -29,6 +46,13 @@ export class Frontend {
    * `package.json` "packageManager" field is honored. Installing pnpm globally
    * via npm would pull the latest pnpm and can break `--frozen-lockfile`
    * against a lockfile produced by a pinned, older pnpm.
+   *
+   * The pnpm store and the Turborepo local cache live on engine cache volumes,
+   * so a later call on the same engine reuses downloaded packages and replays
+   * Turborepo tasks whose inputs did not change. An engine whose state persists
+   * between CI jobs carries both caches from run to run. A source without its
+   * own git repository is committed to a throwaway one, so Turborepo hashes
+   * only source files.
    */
   @func()
   install(source: Directory, nodeVersion: string = "22"): Container {
@@ -37,15 +61,20 @@ export class Frontend {
     // (e.g. a developer's macOS checkout) leaks the wrong esbuild/turbo
     // native binaries and breaks `--frozen-lockfile` installs.
     const cleanSource = dag.directory().withDirectory("/", source, {
-      exclude: ["**/node_modules", "**/dist", "**/.turbo"],
+      exclude: GENERATED.map((dir) => `**/${dir}`),
     })
 
     return dag
       .container()
       .from(`node:${nodeVersion}`)
       .withExec(["corepack", "enable"])
+      .withMountedCache(PNPM_STORE, dag.cacheVolume(`frontend-pnpm-store-node${nodeVersion}`))
+      .withEnvVariable("npm_config_store_dir", PNPM_STORE)
+      .withMountedCache(TURBO_CACHE, dag.cacheVolume("frontend-turbo-cache"))
+      .withEnvVariable("TURBO_CACHE_DIR", TURBO_CACHE)
       .withMountedDirectory("/app", cleanSource)
       .withWorkdir("/app")
+      .withExec(["sh", "-c", INDEX_SOURCE])
       .withExec(["pnpm", "install", "--frozen-lockfile"])
   }
 
