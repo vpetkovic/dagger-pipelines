@@ -48,6 +48,13 @@ import {
   func,
 } from "@dagger.io/dagger"
 
+import { posix } from "node:path"
+
+/** Where .NET functions mount the source. */
+const SOURCE_DIR = "/src"
+/** Where test lanes write their TRX files, one subdirectory per lane. */
+const RESULTS_DIR = "/dotnet-test-results"
+
 import { NodeCi } from "./node.js"
 import { Frontend } from "./frontend.js"
 import { VscodeExtension } from "./vscode-extension.js"
@@ -64,7 +71,7 @@ import { CloudflarePages } from "./cloudflare-pages.js"
 import { DotnetMigrations } from "./dotnet-migrations.js"
 import { Changelog } from "./changelog.js"
 import { Postgres } from "./postgres.js"
-import { assertTestFloor, countTrx } from "./dotnet-test-results.js"
+import { assertTestFloor, countTrx, timeline, trxTimes } from "./dotnet-test-results.js"
 
 export { NodeCi } from "./node.js"
 export { Frontend } from "./frontend.js"
@@ -232,8 +239,8 @@ export class DaggerPipelines {
     return dag
       .container()
       .from(`mcr.microsoft.com/dotnet/sdk:${dotnetVersion}`)
-      .withMountedDirectory("/src", source)
-      .withWorkdir("/src")
+      .withMountedDirectory(SOURCE_DIR, source)
+      .withWorkdir(SOURCE_DIR)
       .withExec(["dotnet", "restore", solution])
   }
 
@@ -263,6 +270,13 @@ export class DaggerPipelines {
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran. The counts come from the TRX file each
    * test assembly writes. The defaults, 0, check nothing and add no logger.
+   *
+   * `firstTestProjects` (comma-separated paths from the source root) start at once, each as its own
+   * `dotnet test`, while the rest of the solution runs alongside them. Name a slow project here so
+   * it does not start last and run alone. It applies to a solution run, not to `testProject`.
+   *
+   * `testVerbosity` is `dotnet test --verbosity`. `minimal` prints only failures and the summary,
+   * which keeps a large suite's log readable; the TRX files the floors read still hold every result.
    */
   @func()
   async test(
@@ -273,42 +287,97 @@ export class DaggerPipelines {
     testProject: string = "",
     minTests: number = 0,
     minTestAssemblies: number = 0,
+    firstTestProjects: string = "",
+    testVerbosity: string = "normal",
   ): Promise<string> {
     const target = testProject || solution
     const built = this.build(source, solution, dotnetVersion, configuration)
-    return this.runTests(built, target, configuration, minTests, minTestAssemblies)
+    return this.runTests(built, target, configuration, minTests, minTestAssemblies, firstTestProjects, testVerbosity)
   }
 
-  /** Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. */
+  /**
+   * Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. With
+   * `firstTestProjects`, each named project and the rest of the solution run as separate lanes at
+   * the same time, each with its own output and results directory; the run fails when any lane fails.
+   */
   private async runTests(
     container: Container,
     target: string,
     configuration: string,
     minTests: number,
     minTestAssemblies: number,
+    firstTestProjects: string,
+    testVerbosity: string,
   ): Promise<string> {
     const floored = minTests > 0 || minTestAssemblies > 0
-    const resultsDir = "/dotnet-test-results"
-    const ran = container.withExec([
-      "dotnet",
-      "test",
-      target,
-      "--no-build",
-      "--configuration",
-      configuration,
-      "--verbosity",
-      "normal",
-      ...(floored ? ["--logger", "trx", "--results-directory", resultsDir] : []),
-    ])
-    const output = await ran.stdout()
+    const lane = (base: Container, what: string, name: string) =>
+      base.withExec([
+        "dotnet",
+        "test",
+        what,
+        "--no-build",
+        "--configuration",
+        configuration,
+        "--verbosity",
+        testVerbosity,
+        ...(floored ? ["--logger", "trx", "--results-directory", posix.join(RESULTS_DIR, name)] : []),
+      ])
+    const lanes = firstTestProjects.trim() === ""
+      ? [{ name: "all", ran: lane(container, target, "all") }]
+      : await this.lanes(container, target, firstTestProjects, lane)
+
+    const output = (await Promise.all(lanes.map(({ ran }) => ran.stdout()))).join("\n")
     if (!floored) return output
 
-    const results = ran.directory(resultsDir)
-    const names = await results.glob("**/*.trx")
-    const count = countTrx(await Promise.all(names.map((name) => results.file(name).contents())))
-    const report = assertTestFloor(count, minTests, minTestAssemblies)
+    const files = (
+      await Promise.all(
+        lanes.map(async ({ name, ran }) => {
+          const results = ran.directory(posix.join(RESULTS_DIR, name))
+          const names = await results.glob("**/*.trx")
+          return Promise.all(names.map((file) => results.file(file).contents()))
+        }),
+      )
+    ).flat()
+    console.log(`Test assemblies, from their TRX files:\n${timeline(trxTimes(files))}`)
+    const report = assertTestFloor(countTrx(files), minTests, minTestAssemblies)
     console.log(report)
     return `${output}\n${report}`
+  }
+
+  /**
+   * One lane per project in `firstTestProjects` (comma-separated paths from the source root) and one
+   * for the rest of `solution`, run through a solution filter. Refuses a target that is not a
+   * solution and a project the solution does not list.
+   */
+  private async lanes(
+    container: Container,
+    solution: string,
+    firstTestProjects: string,
+    lane: (base: Container, what: string, name: string) => Container,
+  ): Promise<{ name: string; ran: Container }[]> {
+    if (!/\.slnx?$/.test(solution))
+      throw new Error(`firstTestProjects needs a solution (.sln or .slnx), not ${solution}`)
+    const normal = (path: string) => posix.normalize(path.trim().replace(/\\/g, "/"))
+    const solutionDir = posix.dirname(normal(solution))
+    const fromRoot = (project: string) => normal(posix.join(solutionDir, project))
+    const listed = (await container.withExec(["dotnet", "sln", solution, "list"]).stdout())
+      .split("\n")
+      .map(normal)
+      .filter((line) => /\.(cs|fs|vb)proj$/.test(line))
+    const first = [...new Set(firstTestProjects.split(",").map(normal).filter((path) => path !== "."))]
+    const missing = first.filter((path) => !listed.some((project) => fromRoot(project) === path))
+    if (missing.length > 0) throw new Error(`firstTestProjects not in ${solution}: ${missing.join(", ")}`)
+
+    const filter = "/tmp/rest-of-solution.slnf"
+    const rest = listed.filter((project) => !first.includes(fromRoot(project)))
+    const withFilter = container.withNewFile(
+      filter,
+      JSON.stringify({ solution: { path: posix.join(SOURCE_DIR, normal(solution)), projects: rest } }),
+    )
+    return [
+      ...first.map((path, i) => ({ name: `first-${i}`, ran: lane(container, path, `first-${i}`) })),
+      { name: "rest", ran: lane(withFilter, filter, "rest") },
+    ]
   }
 
   /**
@@ -377,7 +446,9 @@ export class DaggerPipelines {
    * `DATABASE_URL`). This is opt-in: with `postgres` false (the default) the
    * test container is untouched and behaves exactly as before. The other
    * `postgres*` parameters tune the image, database name, credentials, bound
-   * hostname, and port.
+   * hostname, and port. `postgresServerArgs` are passed to the server command,
+   * for example `-c,fsync=off` for a database that only lives for the run. `firstTestProjects`
+   * and `testVerbosity` work as on `test`.
    *
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran, counted from each assembly's TRX file.
@@ -402,6 +473,9 @@ export class DaggerPipelines {
     postgresConnStringEnv: string = "DATABASE_URL",
     minTests: number = 0,
     minTestAssemblies: number = 0,
+    postgresServerArgs: string[] = [],
+    firstTestProjects: string = "",
+    testVerbosity: string = "normal",
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -416,6 +490,7 @@ export class DaggerPipelines {
         postgresPassword,
         postgresImage,
         postgresPort,
+        postgresServerArgs,
       )
       testContainer = await pg.bind(
         built,
@@ -432,7 +507,7 @@ export class DaggerPipelines {
 
     // Run tests — fail fast before packing
     const target = testProject || solution
-    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies)
+    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies, firstTestProjects, testVerbosity)
 
     // Pack from the same built container
     const projectList = projects.split(",").map((p) => p.trim())
@@ -523,6 +598,43 @@ export class DaggerPipelines {
   }
 
   /**
+   * Self-test for `firstTestProjects` on a two-test-project fixture: naming one project runs it and
+   * the rest once each (7 tests in 2 assemblies), a failing test in the named lane fails the run, and
+   * a project outside the solution or a non-solution target is refused.
+   */
+  @func()
+  async testFirstTestProjects(): Promise<string> {
+    const source = dag.currentModule().source().directory("testdata")
+    const solution = "LanesProject.sln"
+    const first = "tests/TestLib.Lane.Tests/TestLib.Lane.Tests.csproj"
+    const report = await this.test(source, solution, "8.0", "Release", "", 7, 2, first)
+    if (!/executed 7 test\(s\) \(7 total\) across 2 test assembly/.test(report))
+      throw new Error(`expected 7 tests in 2 assemblies, got: ${report.split("\n").pop()}`)
+
+    const refusals: [string, () => Promise<unknown>, RegExp][] = [
+      [
+        "a failing test in the named lane",
+        () =>
+          this.runTests(this.build(source, solution).withEnvVariable("LANE_FAIL", "1"), solution, "Release", 0, 0, first, "minimal"),
+        /exit code|Failed/,
+      ],
+      ["a project outside the solution", () => this.test(source, solution, "8.0", "Release", "", 0, 0, "tests/Missing/Missing.csproj"), /not in LanesProject\.sln/],
+      ["a test project as the target", () => this.test(source, solution, "8.0", "Release", "tests/TestLib.Tests/TestLib.Tests.csproj", 0, 0, first), /needs a solution/],
+    ]
+    for (const [what, run, expected] of refusals) {
+      let refused = false
+      try {
+        await run()
+      } catch (error) {
+        refused = expected.test(String(error))
+        if (!refused) throw error
+      }
+      if (!refused) throw new Error(`${what} did not fail the run`)
+    }
+    return "FIRST_TEST_PROJECTS_OK: 7 tests in 2 assemblies; failing lane, unknown project and non-solution target refused"
+  }
+
+  /**
    * Self-test for the test floors: TRX counters are summed and a file without them is refused, the
    * test project's five tests in one assembly meet floors of five and one, and a floor of six tests
    * or two assemblies fails the run.
@@ -541,6 +653,15 @@ export class DaggerPipelines {
       refusedEmpty = true
     }
     if (!refusedEmpty) throw new Error("countTrx accepted a TRX file without counters")
+
+    const timed = trxTimes([
+      `<TestRun><Times start="2026-01-01T00:00:10Z" finish="2026-01-01T00:00:40Z" /><UnitTest storage="/src/b/Slow.Tests.dll" /></TestRun>`,
+      `<TestRun><Times start="2026-01-01T00:00:00Z" finish="2026-01-01T00:00:05Z" /><UnitTest storage="/src/a/Fast.Tests.dll" /></TestRun>`,
+      "<TestRun />",
+    ])
+    const lines = timeline(timed).split("\n")
+    if (lines.length !== 2 || !/^\s+0\.0s → \s+5\.0s\s+5\.0s  Fast\.Tests\.dll$/.test(lines[0]!) || !/10\.0s → \s+40\.0s\s+30\.0s  Slow\.Tests\.dll$/.test(lines[1]!))
+      throw new Error(`timeline read the sample as:\n${lines.join("\n")}`)
 
     const source = dag.currentModule().source().directory("testdata")
     await this.test(source, "TestProject.sln", "8.0", "Release", "", 5, 1)

@@ -33,6 +33,10 @@ export class Postgres {
    * database, user, and password provisioned by the image's entrypoint. Bind
    * it to any container with `withServiceBinding(host, service)`; the container
    * then reaches Postgres at `host:port`.
+   *
+   * Non-empty `serverArgs` run `postgres <serverArgs>` in place of the image's
+   * command, for example `["-c", "fsync=off"]`; none starts the server exactly
+   * as the image does.
    */
   @func()
   service(
@@ -41,15 +45,18 @@ export class Postgres {
     password: string = "postgres",
     image: string = "postgres:16-alpine",
     port: number = 5432,
+    serverArgs: string[] = [],
   ): Service {
-    return dag
+    const container = dag
       .container()
       .from(image)
       .withEnvVariable("POSTGRES_DB", dbName)
       .withEnvVariable("POSTGRES_USER", user)
       .withEnvVariable("POSTGRES_PASSWORD", password)
       .withExposedPort(port)
-      .asService({ useEntrypoint: true })
+    return serverArgs.length === 0
+      ? container.asService({ useEntrypoint: true })
+      : container.asService({ useEntrypoint: true, args: ["postgres", ...serverArgs] })
   }
 
   /**
@@ -187,5 +194,26 @@ export class Postgres {
       .stdout()
 
     return `CUSTOM_OK (${env}): ${version.trim()}`
+  }
+
+  /**
+   * Start a service with server arguments and prove the server took them
+   *
+   * Turns off `fsync` and `synchronous_commit` and fails unless `SHOW` reports
+   * both off.
+   */
+  @func()
+  async testServerArgs(): Promise<string> {
+    const svc = this.service("app", "postgres", "postgres", "postgres:16-alpine", 5432, [
+      "-c", "fsync=off", "-c", "synchronous_commit=off",
+    ])
+    const client = await this.bind(dag.container().from("postgres:16-alpine"), svc)
+    const shown = (await client
+      .withExec(["sh", "-c", 'psql "$DATABASE_URL" -tAc "show fsync" -c "show synchronous_commit"'])
+      .stdout()).trim().split(/\s+/)
+    if (shown.join(",") !== "off,off") {
+      throw new Error(`expected fsync and synchronous_commit off, got ${shown.join(",")}`)
+    }
+    return "SERVER_ARGS_OK: fsync=off, synchronous_commit=off"
   }
 }
