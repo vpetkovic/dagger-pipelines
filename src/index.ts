@@ -66,7 +66,7 @@ import { CloudflarePages } from "./cloudflare-pages.js"
 import { DotnetMigrations } from "./dotnet-migrations.js"
 import { Changelog } from "./changelog.js"
 import { Postgres } from "./postgres.js"
-import { assertTestFloor, countTrx } from "./dotnet-test-results.js"
+import { assertTestFloor, countTrx, timeline, trxTimes } from "./dotnet-test-results.js"
 
 export { NodeCi } from "./node.js"
 export { Frontend } from "./frontend.js"
@@ -317,8 +317,9 @@ export class DaggerPipelines {
 
     const results = ran.directory(resultsDir)
     const names = await results.glob("**/*.trx")
-    const count = countTrx(await Promise.all(names.map((name) => results.file(name).contents())))
-    const report = assertTestFloor(count, minTests, minTestAssemblies)
+    const files = await Promise.all(names.map((name) => results.file(name).contents()))
+    console.log(`Test assemblies, from their TRX files:\n${timeline(trxTimes(files))}`)
+    const report = assertTestFloor(countTrx(files), minTests, minTestAssemblies)
     console.log(report)
     return `${output}\n${report}`
   }
@@ -620,6 +621,15 @@ export class DaggerPipelines {
       refusedEmpty = true
     }
     if (!refusedEmpty) throw new Error("countTrx accepted a TRX file without counters")
+
+    const timed = trxTimes([
+      `<TestRun><Times start="2026-01-01T00:00:10Z" finish="2026-01-01T00:00:40Z" /><UnitTest storage="/src/b/Slow.Tests.dll" /></TestRun>`,
+      `<TestRun><Times start="2026-01-01T00:00:00Z" finish="2026-01-01T00:00:05Z" /><UnitTest storage="/src/a/Fast.Tests.dll" /></TestRun>`,
+      "<TestRun />",
+    ])
+    const lines = timeline(timed).split("\n")
+    if (lines.length !== 2 || !/^\s+0\.0s → \s+5\.0s\s+5\.0s  Fast\.Tests\.dll$/.test(lines[0]!) || !/10\.0s → \s+40\.0s\s+30\.0s  Slow\.Tests\.dll$/.test(lines[1]!))
+      throw new Error(`timeline read the sample as:\n${lines.join("\n")}`)
 
     const source = dag.currentModule().source().directory("testdata")
     await this.test(source, "TestProject.sln", "8.0", "Release", "", 5, 1)
