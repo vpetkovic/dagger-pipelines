@@ -377,7 +377,8 @@ export class DaggerPipelines {
    * `DATABASE_URL`). This is opt-in: with `postgres` false (the default) the
    * test container is untouched and behaves exactly as before. The other
    * `postgres*` parameters tune the image, database name, credentials, bound
-   * hostname, and port.
+   * hostname, and port. `postgresServerArgs` are passed to the server command,
+   * for example `-c,fsync=off` for a database that only lives for the run.
    *
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran, counted from each assembly's TRX file.
@@ -402,6 +403,7 @@ export class DaggerPipelines {
     postgresConnStringEnv: string = "DATABASE_URL",
     minTests: number = 0,
     minTestAssemblies: number = 0,
+    postgresServerArgs: string[] = [],
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -416,6 +418,7 @@ export class DaggerPipelines {
         postgresPassword,
         postgresImage,
         postgresPort,
+        postgresServerArgs,
       )
       testContainer = await pg.bind(
         built,
