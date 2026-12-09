@@ -58,10 +58,14 @@ export function trxTimes(files: readonly string[]): AssemblyTime[] {
 export function timeline(times: readonly AssemblyTime[]): string {
   if (times.length === 0) return "No TRX file recorded when its assembly ran."
   const origin = Math.min(...times.map((time) => time.start.getTime()))
-  const seconds = (date: Date) => ((date.getTime() - origin) / 1000).toFixed(1).padStart(6)
+  const seconds = (ms: number) => `${(ms / 1000).toFixed(1).padStart(6)}s`
   return [...times]
     .sort((a, b) => a.start.getTime() - b.start.getTime())
-    .map((time) => `${seconds(time.start)}s → ${seconds(time.finish)}s  ${((time.finish.getTime() - time.start.getTime()) / 1000).toFixed(1).padStart(6)}s  ${time.assembly}`)
+    .map(({ assembly, start, finish }) => {
+      const from = seconds(start.getTime() - origin)
+      const to = seconds(finish.getTime() - origin)
+      return `${from} → ${to}  ${seconds(finish.getTime() - start.getTime())}  ${assembly}`
+    })
     .join("\n")
 }
 

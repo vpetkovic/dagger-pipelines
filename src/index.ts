@@ -50,6 +50,11 @@ import {
 
 import { posix } from "node:path"
 
+/** Where .NET functions mount the source. */
+const SOURCE_DIR = "/src"
+/** Where test lanes write their TRX files, one subdirectory per lane. */
+const RESULTS_DIR = "/dotnet-test-results"
+
 import { NodeCi } from "./node.js"
 import { Frontend } from "./frontend.js"
 import { VscodeExtension } from "./vscode-extension.js"
@@ -234,8 +239,8 @@ export class DaggerPipelines {
     return dag
       .container()
       .from(`mcr.microsoft.com/dotnet/sdk:${dotnetVersion}`)
-      .withMountedDirectory("/src", source)
-      .withWorkdir("/src")
+      .withMountedDirectory(SOURCE_DIR, source)
+      .withWorkdir(SOURCE_DIR)
       .withExec(["dotnet", "restore", solution])
   }
 
@@ -290,39 +295,49 @@ export class DaggerPipelines {
     return this.runTests(built, target, configuration, minTests, minTestAssemblies, firstTestProjects, testVerbosity)
   }
 
-  /** Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. */
+  /**
+   * Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. With
+   * `firstTestProjects`, each named project and the rest of the solution run as separate lanes at
+   * the same time, each with its own output and results directory; the run fails when any lane fails.
+   */
   private async runTests(
     container: Container,
     target: string,
     configuration: string,
     minTests: number,
     minTestAssemblies: number,
-    firstTestProjects: string = "",
-    testVerbosity: string = "normal",
+    firstTestProjects: string,
+    testVerbosity: string,
   ): Promise<string> {
     const floored = minTests > 0 || minTestAssemblies > 0
-    const resultsDir = "/dotnet-test-results"
-    const first = firstTestProjects.split(",").map((path) => path.trim()).filter(Boolean)
-    const testArgs = (what: string, lane: string) => [
-      "dotnet",
-      "test",
-      what,
-      "--no-build",
-      "--configuration",
-      configuration,
-      "--verbosity",
-      testVerbosity,
-      ...(floored ? ["--logger", "trx", "--results-directory", posix.join(resultsDir, lane)] : []),
-    ]
-    const ran = first.length === 0
-      ? container.withExec(testArgs(target, ""))
-      : await this.withLanes(container, target, first, testArgs)
-    const output = await ran.stdout()
+    const lane = (base: Container, what: string, name: string) =>
+      base.withExec([
+        "dotnet",
+        "test",
+        what,
+        "--no-build",
+        "--configuration",
+        configuration,
+        "--verbosity",
+        testVerbosity,
+        ...(floored ? ["--logger", "trx", "--results-directory", posix.join(RESULTS_DIR, name)] : []),
+      ])
+    const lanes = firstTestProjects.trim() === ""
+      ? [{ name: "all", ran: lane(container, target, "all") }]
+      : await this.lanes(container, target, firstTestProjects, lane)
+
+    const output = (await Promise.all(lanes.map(({ ran }) => ran.stdout()))).join("\n")
     if (!floored) return output
 
-    const results = ran.directory(resultsDir)
-    const names = await results.glob("**/*.trx")
-    const files = await Promise.all(names.map((name) => results.file(name).contents()))
+    const files = (
+      await Promise.all(
+        lanes.map(async ({ name, ran }) => {
+          const results = ran.directory(posix.join(RESULTS_DIR, name))
+          const names = await results.glob("**/*.trx")
+          return Promise.all(names.map((file) => results.file(file).contents()))
+        }),
+      )
+    ).flat()
     console.log(`Test assemblies, from their TRX files:\n${timeline(trxTimes(files))}`)
     const report = assertTestFloor(countTrx(files), minTests, minTestAssemblies)
     console.log(report)
@@ -330,43 +345,39 @@ export class DaggerPipelines {
   }
 
   /**
-   * Runs each of `first` as its own `dotnet test` in the background and the rest of `solution`
-   * through a solution filter in the foreground, each with its own results directory, and fails
-   * when any of them fails. The background runs' output follows the foreground's.
+   * One lane per project in `firstTestProjects` (comma-separated paths from the source root) and one
+   * for the rest of `solution`, run through a solution filter. Refuses a target that is not a
+   * solution and a project the solution does not list.
    */
-  private async withLanes(
+  private async lanes(
     container: Container,
     solution: string,
-    first: string[],
-    testArgs: (what: string, lane: string) => string[],
-  ): Promise<Container> {
-    const normal = (path: string) => posix.normalize(path.replace(/\\/g, "/"))
+    firstTestProjects: string,
+    lane: (base: Container, what: string, name: string) => Container,
+  ): Promise<{ name: string; ran: Container }[]> {
+    if (!/\.slnx?$/.test(solution))
+      throw new Error(`firstTestProjects needs a solution (.sln or .slnx), not ${solution}`)
+    const normal = (path: string) => posix.normalize(path.trim().replace(/\\/g, "/"))
     const solutionDir = posix.dirname(normal(solution))
+    const fromRoot = (project: string) => normal(posix.join(solutionDir, project))
     const listed = (await container.withExec(["dotnet", "sln", solution, "list"]).stdout())
       .split("\n")
-      .map((line) => normal(line.trim()))
+      .map(normal)
       .filter((line) => /\.(cs|fs|vb)proj$/.test(line))
-    const fromRoot = (project: string) => normal(posix.join(solutionDir, project))
-    const wanted = new Set(first.map(normal))
-    const missing = [...wanted].filter((path) => !listed.some((project) => fromRoot(project) === path))
+    const first = [...new Set(firstTestProjects.split(",").map(normal).filter((path) => path !== "."))]
+    const missing = first.filter((path) => !listed.some((project) => fromRoot(project) === path))
     if (missing.length > 0) throw new Error(`firstTestProjects not in ${solution}: ${missing.join(", ")}`)
 
     const filter = "/tmp/rest-of-solution.slnf"
-    const rest = listed.filter((project) => !wanted.has(fromRoot(project)))
-    const quote = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`
-    const command = (args: string[]) => args.map(quote).join(" ")
-    const script = [
-      "status=0",
-      "pids=''",
-      ...[...wanted].map((path, i) => `${command(testArgs(path, `first-${i}`))} > /tmp/first-${i}.log 2>&1 & pids="$pids $!"`),
-      `${command(testArgs(filter, "rest"))} || status=1`,
-      'for pid in $pids; do wait "$pid" || status=1; done',
-      "cat /tmp/first-*.log",
-      'exit "$status"',
-    ].join("\n")
-    return container
-      .withNewFile(filter, JSON.stringify({ solution: { path: posix.join("/src", normal(solution)), projects: rest } }))
-      .withExec(["sh", "-c", script])
+    const rest = listed.filter((project) => !first.includes(fromRoot(project)))
+    const withFilter = container.withNewFile(
+      filter,
+      JSON.stringify({ solution: { path: posix.join(SOURCE_DIR, normal(solution)), projects: rest } }),
+    )
+    return [
+      ...first.map((path, i) => ({ name: `first-${i}`, ran: lane(container, path, `first-${i}`) })),
+      { name: "rest", ran: lane(withFilter, filter, "rest") },
+    ]
   }
 
   /**
@@ -587,25 +598,40 @@ export class DaggerPipelines {
   }
 
   /**
-   * Self-test for `firstTestProjects`: the named project runs once, in its own lane, so the fixture's
-   * five tests count in one assembly, and a project the solution does not list is refused.
+   * Self-test for `firstTestProjects` on a two-test-project fixture: naming one project runs it and
+   * the rest once each (7 tests in 2 assemblies), a failing test in the named lane fails the run, and
+   * a project outside the solution or a non-solution target is refused.
    */
   @func()
   async testFirstTestProjects(): Promise<string> {
     const source = dag.currentModule().source().directory("testdata")
-    const project = "tests/TestLib.Tests/TestLib.Tests.csproj"
-    const report = await this.test(source, "TestProject.sln", "8.0", "Release", "", 5, 1, project)
-    if (!/executed 5 test\(s\) \(5 total\) across 1 test assembly/.test(report))
-      throw new Error(`expected 5 tests in 1 assembly, got: ${report.split("\n").pop()}`)
-    let refused = false
-    try {
-      await this.test(source, "TestProject.sln", "8.0", "Release", "", 0, 0, "tests/Missing/Missing.csproj")
-    } catch (error) {
-      refused = /not in TestProject\.sln/.test(String(error))
-      if (!refused) throw error
+    const solution = "LanesProject.sln"
+    const first = "tests/TestLib.Lane.Tests/TestLib.Lane.Tests.csproj"
+    const report = await this.test(source, solution, "8.0", "Release", "", 7, 2, first)
+    if (!/executed 7 test\(s\) \(7 total\) across 2 test assembly/.test(report))
+      throw new Error(`expected 7 tests in 2 assemblies, got: ${report.split("\n").pop()}`)
+
+    const refusals: [string, () => Promise<unknown>, RegExp][] = [
+      [
+        "a failing test in the named lane",
+        () =>
+          this.runTests(this.build(source, solution).withEnvVariable("LANE_FAIL", "1"), solution, "Release", 0, 0, first, "minimal"),
+        /exit code|Failed/,
+      ],
+      ["a project outside the solution", () => this.test(source, solution, "8.0", "Release", "", 0, 0, "tests/Missing/Missing.csproj"), /not in LanesProject\.sln/],
+      ["a test project as the target", () => this.test(source, solution, "8.0", "Release", "tests/TestLib.Tests/TestLib.Tests.csproj", 0, 0, first), /needs a solution/],
+    ]
+    for (const [what, run, expected] of refusals) {
+      let refused = false
+      try {
+        await run()
+      } catch (error) {
+        refused = expected.test(String(error))
+        if (!refused) throw error
+      }
+      if (!refused) throw new Error(`${what} did not fail the run`)
     }
-    if (!refused) throw new Error("a first test project outside the solution was not refused")
-    return "FIRST_TEST_PROJECTS_OK: 5 tests in 1 assembly; unknown project refused"
+    return "FIRST_TEST_PROJECTS_OK: 7 tests in 2 assemblies; failing lane, unknown project and non-solution target refused"
   }
 
   /**

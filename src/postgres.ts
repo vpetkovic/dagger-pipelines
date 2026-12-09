@@ -34,8 +34,9 @@ export class Postgres {
    * it to any container with `withServiceBinding(host, service)`; the container
    * then reaches Postgres at `host:port`.
    *
-   * `serverArgs` are passed to the `postgres` server command, for example
-   * `["-c", "fsync=off"]`; none starts the server exactly as the image does.
+   * Non-empty `serverArgs` run `postgres <serverArgs>` in place of the image's
+   * command, for example `["-c", "fsync=off"]`; none starts the server exactly
+   * as the image does.
    */
   @func()
   service(
