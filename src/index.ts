@@ -269,6 +269,9 @@ export class DaggerPipelines {
    * `firstTestProjects` (comma-separated paths from the source root) start at once, each as its own
    * `dotnet test`, while the rest of the solution runs alongside them. Name a slow project here so
    * it does not start last and run alone. It applies to a solution run, not to `testProject`.
+   *
+   * `testVerbosity` is `dotnet test --verbosity`. `minimal` prints only failures and the summary,
+   * which keeps a large suite's log readable; the TRX files the floors read still hold every result.
    */
   @func()
   async test(
@@ -280,10 +283,11 @@ export class DaggerPipelines {
     minTests: number = 0,
     minTestAssemblies: number = 0,
     firstTestProjects: string = "",
+    testVerbosity: string = "normal",
   ): Promise<string> {
     const target = testProject || solution
     const built = this.build(source, solution, dotnetVersion, configuration)
-    return this.runTests(built, target, configuration, minTests, minTestAssemblies, firstTestProjects)
+    return this.runTests(built, target, configuration, minTests, minTestAssemblies, firstTestProjects, testVerbosity)
   }
 
   /** Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. */
@@ -294,6 +298,7 @@ export class DaggerPipelines {
     minTests: number,
     minTestAssemblies: number,
     firstTestProjects: string = "",
+    testVerbosity: string = "normal",
   ): Promise<string> {
     const floored = minTests > 0 || minTestAssemblies > 0
     const resultsDir = "/dotnet-test-results"
@@ -306,7 +311,7 @@ export class DaggerPipelines {
       "--configuration",
       configuration,
       "--verbosity",
-      "normal",
+      testVerbosity,
       ...(floored ? ["--logger", "trx", "--results-directory", posix.join(resultsDir, lane)] : []),
     ]
     const ran = first.length === 0
@@ -432,7 +437,7 @@ export class DaggerPipelines {
    * `postgres*` parameters tune the image, database name, credentials, bound
    * hostname, and port. `postgresServerArgs` are passed to the server command,
    * for example `-c,fsync=off` for a database that only lives for the run. `firstTestProjects`
-   * works as on `test`.
+   * and `testVerbosity` work as on `test`.
    *
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran, counted from each assembly's TRX file.
@@ -459,6 +464,7 @@ export class DaggerPipelines {
     minTestAssemblies: number = 0,
     postgresServerArgs: string[] = [],
     firstTestProjects: string = "",
+    testVerbosity: string = "normal",
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -490,7 +496,7 @@ export class DaggerPipelines {
 
     // Run tests — fail fast before packing
     const target = testProject || solution
-    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies, firstTestProjects)
+    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies, firstTestProjects, testVerbosity)
 
     // Pack from the same built container
     const projectList = projects.split(",").map((p) => p.trim())
