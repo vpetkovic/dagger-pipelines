@@ -48,6 +48,8 @@ import {
   func,
 } from "@dagger.io/dagger"
 
+import { posix } from "node:path"
+
 import { NodeCi } from "./node.js"
 import { Frontend } from "./frontend.js"
 import { VscodeExtension } from "./vscode-extension.js"
@@ -263,6 +265,10 @@ export class DaggerPipelines {
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran. The counts come from the TRX file each
    * test assembly writes. The defaults, 0, check nothing and add no logger.
+   *
+   * `firstTestProjects` (comma-separated paths from the source root) start at once, each as its own
+   * `dotnet test`, while the rest of the solution runs alongside them. Name a slow project here so
+   * it does not start last and run alone. It applies to a solution run, not to `testProject`.
    */
   @func()
   async test(
@@ -273,10 +279,11 @@ export class DaggerPipelines {
     testProject: string = "",
     minTests: number = 0,
     minTestAssemblies: number = 0,
+    firstTestProjects: string = "",
   ): Promise<string> {
     const target = testProject || solution
     const built = this.build(source, solution, dotnetVersion, configuration)
-    return this.runTests(built, target, configuration, minTests, minTestAssemblies)
+    return this.runTests(built, target, configuration, minTests, minTestAssemblies, firstTestProjects)
   }
 
   /** Runs `dotnet test` in `container` and, when a floor is set, holds the run to it. */
@@ -286,20 +293,25 @@ export class DaggerPipelines {
     configuration: string,
     minTests: number,
     minTestAssemblies: number,
+    firstTestProjects: string = "",
   ): Promise<string> {
     const floored = minTests > 0 || minTestAssemblies > 0
     const resultsDir = "/dotnet-test-results"
-    const ran = container.withExec([
+    const first = firstTestProjects.split(",").map((path) => path.trim()).filter(Boolean)
+    const testArgs = (what: string, lane: string) => [
       "dotnet",
       "test",
-      target,
+      what,
       "--no-build",
       "--configuration",
       configuration,
       "--verbosity",
       "normal",
-      ...(floored ? ["--logger", "trx", "--results-directory", resultsDir] : []),
-    ])
+      ...(floored ? ["--logger", "trx", "--results-directory", posix.join(resultsDir, lane)] : []),
+    ]
+    const ran = first.length === 0
+      ? container.withExec(testArgs(target, ""))
+      : await this.withLanes(container, target, first, testArgs)
     const output = await ran.stdout()
     if (!floored) return output
 
@@ -309,6 +321,46 @@ export class DaggerPipelines {
     const report = assertTestFloor(count, minTests, minTestAssemblies)
     console.log(report)
     return `${output}\n${report}`
+  }
+
+  /**
+   * Runs each of `first` as its own `dotnet test` in the background and the rest of `solution`
+   * through a solution filter in the foreground, each with its own results directory, and fails
+   * when any of them fails. The background runs' output follows the foreground's.
+   */
+  private async withLanes(
+    container: Container,
+    solution: string,
+    first: string[],
+    testArgs: (what: string, lane: string) => string[],
+  ): Promise<Container> {
+    const normal = (path: string) => posix.normalize(path.replace(/\\/g, "/"))
+    const solutionDir = posix.dirname(normal(solution))
+    const listed = (await container.withExec(["dotnet", "sln", solution, "list"]).stdout())
+      .split("\n")
+      .map((line) => normal(line.trim()))
+      .filter((line) => /\.(cs|fs|vb)proj$/.test(line))
+    const fromRoot = (project: string) => normal(posix.join(solutionDir, project))
+    const wanted = new Set(first.map(normal))
+    const missing = [...wanted].filter((path) => !listed.some((project) => fromRoot(project) === path))
+    if (missing.length > 0) throw new Error(`firstTestProjects not in ${solution}: ${missing.join(", ")}`)
+
+    const filter = "/tmp/rest-of-solution.slnf"
+    const rest = listed.filter((project) => !wanted.has(fromRoot(project)))
+    const quote = (arg: string) => `'${arg.replace(/'/g, `'\\''`)}'`
+    const command = (args: string[]) => args.map(quote).join(" ")
+    const script = [
+      "status=0",
+      "pids=''",
+      ...[...wanted].map((path, i) => `${command(testArgs(path, `first-${i}`))} > /tmp/first-${i}.log 2>&1 & pids="$pids $!"`),
+      `${command(testArgs(filter, "rest"))} || status=1`,
+      'for pid in $pids; do wait "$pid" || status=1; done',
+      "cat /tmp/first-*.log",
+      'exit "$status"',
+    ].join("\n")
+    return container
+      .withNewFile(filter, JSON.stringify({ solution: { path: posix.join("/src", normal(solution)), projects: rest } }))
+      .withExec(["sh", "-c", script])
   }
 
   /**
@@ -378,7 +430,8 @@ export class DaggerPipelines {
    * test container is untouched and behaves exactly as before. The other
    * `postgres*` parameters tune the image, database name, credentials, bound
    * hostname, and port. `postgresServerArgs` are passed to the server command,
-   * for example `-c,fsync=off` for a database that only lives for the run.
+   * for example `-c,fsync=off` for a database that only lives for the run. `firstTestProjects`
+   * works as on `test`.
    *
    * Set `minTests` or `minTestAssemblies` above 0 to fail the run when fewer tests executed
    * (skipped tests left out) or fewer test assemblies ran, counted from each assembly's TRX file.
@@ -404,6 +457,7 @@ export class DaggerPipelines {
     minTests: number = 0,
     minTestAssemblies: number = 0,
     postgresServerArgs: string[] = [],
+    firstTestProjects: string = "",
   ): Promise<Container> {
     const built = this.build(source, solution, dotnetVersion, configuration)
 
@@ -435,7 +489,7 @@ export class DaggerPipelines {
 
     // Run tests — fail fast before packing
     const target = testProject || solution
-    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies)
+    await this.runTests(testContainer, target, configuration, minTests, minTestAssemblies, firstTestProjects)
 
     // Pack from the same built container
     const projectList = projects.split(",").map((p) => p.trim())
@@ -523,6 +577,28 @@ export class DaggerPipelines {
   async testTest(): Promise<string> {
     const source = dag.currentModule().source().directory("testdata")
     return this.test(source, "TestProject.sln")
+  }
+
+  /**
+   * Self-test for `firstTestProjects`: the named project runs once, in its own lane, so the fixture's
+   * five tests count in one assembly, and a project the solution does not list is refused.
+   */
+  @func()
+  async testFirstTestProjects(): Promise<string> {
+    const source = dag.currentModule().source().directory("testdata")
+    const project = "tests/TestLib.Tests/TestLib.Tests.csproj"
+    const report = await this.test(source, "TestProject.sln", "8.0", "Release", "", 5, 1, project)
+    if (!/executed 5 test\(s\) \(5 total\) across 1 test assembly/.test(report))
+      throw new Error(`expected 5 tests in 1 assembly, got: ${report.split("\n").pop()}`)
+    let refused = false
+    try {
+      await this.test(source, "TestProject.sln", "8.0", "Release", "", 0, 0, "tests/Missing/Missing.csproj")
+    } catch (error) {
+      refused = /not in TestProject\.sln/.test(String(error))
+      if (!refused) throw error
+    }
+    if (!refused) throw new Error("a first test project outside the solution was not refused")
+    return "FIRST_TEST_PROJECTS_OK: 5 tests in 1 assembly; unknown project refused"
   }
 
   /**
