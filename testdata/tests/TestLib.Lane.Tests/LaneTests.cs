@@ -11,3 +11,9 @@ public class LaneTests
     [Fact]
     public void Fails_only_when_asked() => Assert.NotEqual("1", Environment.GetEnvironmentVariable("LANE_FAIL"));
 }
+
+public class SecondLaneTests
+{
+    [Fact]
+    public void Adds_more() => Assert.Equal(8, Calculator.Add(5, 3));
+}
