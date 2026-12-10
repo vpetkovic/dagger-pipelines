@@ -22,9 +22,20 @@ import { runCommand } from "./node-utils.js"
 
 const PNPM_STORE = "/cache/pnpm-store"
 const TURBO_CACHE = "/cache/turbo"
+const METRO_CACHE = "/tmp/metro-cache"
 
 /** What the container generates; never taken from the host, never hashed by Turborepo. */
 const GENERATED = ["node_modules", "dist", ".turbo", "*.tsbuildinfo"]
+
+/** Workspace manifests and lockfile inputs that `pnpm install --frozen-lockfile` reads. */
+const MANIFEST_INCLUDE = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  ".npmrc",
+  "patches/**",
+  "**/package.json",
+]
 
 /**
  * Commits the mounted source to a throwaway git repository that ignores
@@ -61,6 +72,12 @@ export class Frontend {
       exclude: GENERATED.map((pattern) => `**/${pattern}`),
     })
 
+    // Install dependencies from manifests and lockfile alone so code-only edits reuse the
+    // installed node_modules layer without re-running `pnpm install --frozen-lockfile`.
+    const manifests = dag.directory().withDirectory("/", cleanSource, {
+      include: MANIFEST_INCLUDE,
+    })
+
     return dag
       .container()
       .from(`node:${nodeVersion}`)
@@ -69,10 +86,12 @@ export class Frontend {
       .withEnvVariable("npm_config_store_dir", PNPM_STORE)
       .withMountedCache(TURBO_CACHE, dag.cacheVolume(`frontend-turbo-cache-node${nodeVersion}`))
       .withEnvVariable("TURBO_CACHE_DIR", TURBO_CACHE)
-      .withMountedDirectory("/app", cleanSource)
+      .withMountedCache(METRO_CACHE, dag.cacheVolume(`frontend-metro-cache-node${nodeVersion}`))
       .withWorkdir("/app")
-      .withExec(["sh", "-c", INDEX_SOURCE])
+      .withDirectory("/app", manifests)
       .withExec(["pnpm", "install", "--frozen-lockfile"])
+      .withDirectory("/app", cleanSource)
+      .withExec(["sh", "-c", INDEX_SOURCE])
   }
 
   /**

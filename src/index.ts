@@ -54,6 +54,8 @@ import { posix } from "node:path"
 const SOURCE_DIR = "/src"
 /** Where test lanes write their TRX files, one subdirectory per lane. */
 const RESULTS_DIR = "/dotnet-test-results"
+/** Where .NET restore caches downloaded NuGet packages across runs on the same engine. */
+const NUGET_CACHE = "/cache/nuget-packages"
 
 import { NodeCi } from "./node.js"
 import { Frontend } from "./frontend.js"
@@ -71,7 +73,16 @@ import { CloudflarePages } from "./cloudflare-pages.js"
 import { DotnetMigrations } from "./dotnet-migrations.js"
 import { Changelog } from "./changelog.js"
 import { Postgres } from "./postgres.js"
-import { assertTestFloor, countTrx, timeline, trxTimes } from "./dotnet-test-results.js"
+import {
+  assertTestFloor,
+  countTrx,
+  parseFirstTestProject,
+  parseListedClasses,
+  partitionClasses,
+  shardRunSettings,
+  timeline,
+  trxTimes,
+} from "./dotnet-test-results.js"
 
 export { NodeCi } from "./node.js"
 export { Frontend } from "./frontend.js"
@@ -239,6 +250,8 @@ export class DaggerPipelines {
     return dag
       .container()
       .from(`mcr.microsoft.com/dotnet/sdk:${dotnetVersion}`)
+      .withMountedCache(NUGET_CACHE, dag.cacheVolume(`dotnet-nuget-packages-${dotnetVersion}`))
+      .withEnvVariable("NUGET_PACKAGES", NUGET_CACHE)
       .withMountedDirectory(SOURCE_DIR, source)
       .withWorkdir(SOURCE_DIR)
       .withExec(["dotnet", "restore", solution])
@@ -310,7 +323,7 @@ export class DaggerPipelines {
     testVerbosity: string,
   ): Promise<string> {
     const floored = minTests > 0 || minTestAssemblies > 0
-    const lane = (base: Container, what: string, name: string) =>
+    const lane = (base: Container, what: string, name: string, extraArgs: string[] = []) =>
       base.withExec([
         "dotnet",
         "test",
@@ -320,11 +333,12 @@ export class DaggerPipelines {
         configuration,
         "--verbosity",
         testVerbosity,
+        ...extraArgs,
         ...(floored ? ["--logger", "trx", "--results-directory", posix.join(RESULTS_DIR, name)] : []),
       ])
     const lanes = firstTestProjects.trim() === ""
       ? [{ name: "all", ran: lane(container, target, "all") }]
-      : await this.lanes(container, target, firstTestProjects, lane)
+      : await this.lanes(container, target, configuration, firstTestProjects, lane)
 
     const output = (await Promise.all(lanes.map(({ ran }) => ran.stdout()))).join("\n")
     if (!floored) return output
@@ -345,15 +359,17 @@ export class DaggerPipelines {
   }
 
   /**
-   * One lane per project in `firstTestProjects` (comma-separated paths from the source root) and one
-   * for the rest of `solution`, run through a solution filter. Refuses a target that is not a
-   * solution and a project the solution does not list.
+   * One lane per project in `firstTestProjects` (comma-separated paths from the source root, each
+   * optionally suffixed with `:N` to shard its test classes across N parallel `dotnet test`
+   * processes) and one for the rest of `solution`, run through a solution filter. Refuses a target
+   * that is not a solution, an invalid shard count, or a project the solution does not list.
    */
   private async lanes(
     container: Container,
     solution: string,
+    configuration: string,
     firstTestProjects: string,
-    lane: (base: Container, what: string, name: string) => Container,
+    lane: (base: Container, what: string, name: string, extraArgs?: string[]) => Container,
   ): Promise<{ name: string; ran: Container }[]> {
     if (!/\.slnx?$/.test(solution))
       throw new Error(`firstTestProjects needs a solution (.sln or .slnx), not ${solution}`)
@@ -364,20 +380,57 @@ export class DaggerPipelines {
       .split("\n")
       .map(normal)
       .filter((line) => /\.(cs|fs|vb)proj$/.test(line))
-    const first = [...new Set(firstTestProjects.split(",").map(normal).filter((path) => path !== "."))]
-    const missing = first.filter((path) => !listed.some((project) => fromRoot(project) === path))
-    if (missing.length > 0) throw new Error(`firstTestProjects not in ${solution}: ${missing.join(", ")}`)
 
+    const parsed = firstTestProjects
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "")
+      .map((entry) => parseFirstTestProject(entry, normal))
+      .filter(({ path }) => path !== ".")
+    // Deduplicate by path, keeping the highest requested shard count.
+    const byPath = new Map<string, number>()
+    for (const { path, shards } of parsed) {
+      byPath.set(path, Math.max(byPath.get(path) ?? 1, shards))
+    }
+    const first = [...byPath.entries()].map(([path, shards]) => ({ path, shards }))
+    const missing = first.filter(({ path }) => !listed.some((project) => fromRoot(project) === path))
+    if (missing.length > 0)
+      throw new Error(`firstTestProjects not in ${solution}: ${missing.map((m) => m.path).join(", ")}`)
+
+    const firstPaths = new Set(first.map((f) => f.path))
     const filter = "/tmp/rest-of-solution.slnf"
-    const rest = listed.filter((project) => !first.includes(fromRoot(project)))
+    const rest = listed.filter((project) => !firstPaths.has(fromRoot(project)))
     const withFilter = container.withNewFile(
       filter,
       JSON.stringify({ solution: { path: posix.join(SOURCE_DIR, normal(solution)), projects: rest } }),
     )
-    return [
-      ...first.map((path, i) => ({ name: `first-${i}`, ran: lane(container, path, `first-${i}`) })),
-      { name: "rest", ran: lane(withFilter, filter, "rest") },
-    ]
+
+    const result: { name: string; ran: Container }[] = []
+    for (let i = 0; i < first.length; i++) {
+      const { path, shards } = first[i]!
+      if (shards === 1) {
+        result.push({ name: `first-${i}`, ran: lane(container, path, `first-${i}`) })
+        continue
+      }
+      const listedTests = await container
+        .withExec(["dotnet", "test", path, "--no-build", "--configuration", configuration, "--list-tests"])
+        .stdout()
+      const buckets = partitionClasses(parseListedClasses(listedTests), shards)
+      if (buckets.length <= 1) {
+        result.push({ name: `first-${i}`, ran: lane(container, path, `first-${i}`) })
+        continue
+      }
+      for (let s = 0; s < buckets.length; s++) {
+        const settingsPath = `/tmp/shard-${i}-${s}.runsettings`
+        const withSettings = container.withNewFile(settingsPath, shardRunSettings(buckets[s]!))
+        result.push({
+          name: `first-${i}-s${s}`,
+          ran: lane(withSettings, path, `first-${i}-s${s}`, ["--settings", settingsPath]),
+        })
+      }
+    }
+    result.push({ name: "rest", ran: lane(withFilter, filter, "rest") })
+    return result
   }
 
   /**
@@ -599,17 +652,22 @@ export class DaggerPipelines {
 
   /**
    * Self-test for `firstTestProjects` on a two-test-project fixture: naming one project runs it and
-   * the rest once each (7 tests in 2 assemblies), a failing test in the named lane fails the run, and
-   * a project outside the solution or a non-solution target is refused.
+   * the rest once each (8 tests in 2 assemblies), sharding it (`:2`) runs all 8 tests across 2
+   * distinct assemblies with zero duplication or drops, a failing test in the named or sharded lane
+   * fails the run, and invalid shard counts, unlisted projects or non-solution targets are refused.
    */
   @func()
   async testFirstTestProjects(): Promise<string> {
     const source = dag.currentModule().source().directory("testdata")
     const solution = "LanesProject.sln"
     const first = "tests/TestLib.Lane.Tests/TestLib.Lane.Tests.csproj"
-    const report = await this.test(source, solution, "8.0", "Release", "", 7, 2, first)
-    if (!/executed 7 test\(s\) \(7 total\) across 2 test assembly/.test(report))
-      throw new Error(`expected 7 tests in 2 assemblies, got: ${report.split("\n").pop()}`)
+    const report = await this.test(source, solution, "8.0", "Release", "", 8, 2, first)
+    if (!/executed 8 test\(s\) \(8 total\) across 2 test assembly/.test(report))
+      throw new Error(`expected 8 tests in 2 assemblies, got: ${report.split("\n").pop()}`)
+
+    const sharded = await this.test(source, solution, "8.0", "Release", "", 8, 2, `${first}:2`)
+    if (!/executed 8 test\(s\) \(8 total\) across 2 test assembly/.test(sharded))
+      throw new Error(`expected 8 tests in 2 distinct assemblies when sharded, got: ${sharded.split("\n").pop()}`)
 
     const refusals: [string, () => Promise<unknown>, RegExp][] = [
       [
@@ -618,6 +676,13 @@ export class DaggerPipelines {
           this.runTests(this.build(source, solution).withEnvVariable("LANE_FAIL", "1"), solution, "Release", 0, 0, first, "minimal"),
         /exit code|Failed/,
       ],
+      [
+        "a failing test in a sharded lane",
+        () =>
+          this.runTests(this.build(source, solution).withEnvVariable("LANE_FAIL", "1"), solution, "Release", 0, 0, `${first}:2`, "minimal"),
+        /exit code|Failed/,
+      ],
+      ["an invalid shard count", () => this.test(source, solution, "8.0", "Release", "", 0, 0, `${first}:0`), /Invalid shard count/],
       ["a project outside the solution", () => this.test(source, solution, "8.0", "Release", "", 0, 0, "tests/Missing/Missing.csproj"), /not in LanesProject\.sln/],
       ["a test project as the target", () => this.test(source, solution, "8.0", "Release", "tests/TestLib.Tests/TestLib.Tests.csproj", 0, 0, first), /needs a solution/],
     ]
@@ -631,7 +696,7 @@ export class DaggerPipelines {
       }
       if (!refused) throw new Error(`${what} did not fail the run`)
     }
-    return "FIRST_TEST_PROJECTS_OK: 7 tests in 2 assemblies; failing lane, unknown project and non-solution target refused"
+    return "FIRST_TEST_PROJECTS_OK: 8 tests in 2 assemblies (unsharded & sharded); failing lane, invalid shards, unknown project and non-solution target refused"
   }
 
   /**
